@@ -14,6 +14,7 @@ const state = {
   username: '',
   profile: null,
   reposts: [],
+  totalRemoved: 0,
   job: { type: null, running: false, stop: false, progress: '' },
   log: [],
 };
@@ -38,7 +39,7 @@ function runJob(type, fn) {
 const back = (res, msg) => res.redirect('/' + (msg ? `?msg=${encodeURIComponent(msg)}` : ''));
 
 app.get('/', async (req, res) => {
-  const counts = { pending: 0, removed: 0, failed: 0 };
+  const counts = { pending: 0, removed: 0, failed: 0, gone: 0 };
   state.reposts.forEach((r) => { counts[r.status]++; });
   res.render('index', {
     state,
@@ -68,6 +69,7 @@ app.post('/browser/close', async (req, res) => {
 
 app.post('/scan', (req, res) => {
   const username = (req.body.username || '').trim().replace(/^@/, '');
+  const limit = Math.min(Math.max(parseInt(req.body.limit, 10) || 300, 1), 30000);
   if (!/^[A-Za-z0-9._]{2,24}$/.test(username)) return back(res, 'Invalid username.');
   if (!tt.isOpen()) return back(res, 'Open the browser first.');
   if (state.job.running) return back(res, 'A job is already running.');
@@ -75,16 +77,17 @@ app.post('/scan', (req, res) => {
   state.username = username;
   state.profile = null;
   state.reposts = [];
-  log(`Scanning @${username}`);
+  log(`Scanning @${username} (up to ${limit})`);
 
   runJob('scan', async () => {
     const { profile, reposts } = await tt.scanReposts(username, {
+      limit,
       onProgress: (p) => { state.job.progress = p; },
       shouldStop: () => state.job.stop,
     });
     state.profile = profile;
     state.reposts = reposts;
-    log(`Found ${reposts.length} reposts`);
+    log(`Loaded ${reposts.length} reposts`);
   });
   back(res);
 });
@@ -93,9 +96,11 @@ app.post('/remove', async (req, res) => {
   if (state.job.running) return back(res, 'A job is already running.');
   if (!(await tt.isLoggedIn())) return back(res, 'Not logged in. Log in inside the opened browser window first.');
 
-  const selected = new Set([].concat(req.body.urls || []));
-  const targets = state.reposts.filter((r) => selected.has(r.url) && r.status !== 'removed');
-  if (!targets.length) return back(res, 'Nothing selected.');
+  const count = Math.max(parseInt(req.body.count, 10) || 1, 1);
+  const targets = state.reposts
+    .filter((r) => r.status === 'pending' || r.status === 'failed')
+    .slice(0, count);
+  if (!targets.length) return back(res, 'Nothing to remove. Scan first.');
 
   log(`Removing ${targets.length} reposts`);
   runJob('remove', async () => {
@@ -108,16 +113,27 @@ app.post('/remove', async (req, res) => {
         await tt.removeRepost(r.url);
         r.status = 'removed';
         r.error = null;
+        state.totalRemoved++;
         fails = 0;
         log(`Removed ${r.url}`);
       } catch (e) {
-        r.status = 'failed';
-        r.error = e.message.split('\n')[0];
-        fails++;
-        log(`Failed ${r.url}: ${r.error}`);
-        if (fails >= 3) {
-          log('3 failures in a row. Stopping (rate limit or outdated selector).');
+        const msg = e.message.split('\n')[0];
+        r.error = msg;
+        if (msg.startsWith('UNAVAILABLE')) {
+          r.status = 'gone';
+          log(`Skipped (unavailable) ${r.url}: ${msg}`);
+        } else if (msg.startsWith('BLOCKED')) {
+          r.status = 'failed';
+          log(`${msg}. Stopping. Wait about an hour, then rescan and continue.`);
           break;
+        } else {
+          r.status = 'failed';
+          fails++;
+          log(`Failed ${r.url}: ${msg}`);
+          if (fails >= 3) {
+            log('3 failures in a row. Stopping (outdated selector?). Check the newest error-*.png.');
+            break;
+          }
         }
       }
       done++;

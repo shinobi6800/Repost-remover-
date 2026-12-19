@@ -206,12 +206,33 @@ async function debugRepostIcon(page) {
   console.log(JSON.stringify(info, null, 2));
 }
 
+function classifyStatus(status) {
+  if (status === 404 || status === 410) {
+    return new Error(`UNAVAILABLE: HTTP ${status} (video deleted or private)`);
+  }
+  return new Error(`BLOCKED: HTTP ${status} (rate limit or bot block, wait about an hour)`);
+}
+
 async function removeRepost(url) {
   if (!ctx) throw new Error('Browser is not open');
   const page = await getPage();
   try {
-    await page.goto(url, { waitUntil: 'domcontentloaded' });
+    let resp = null;
+    try {
+      resp = await page.goto(url, { waitUntil: 'domcontentloaded' });
+    } catch (e) {
+      if (!/ERR_HTTP_RESPONSE_CODE_FAILURE/.test(e.message)) throw e;
+      const r = await ctx.request.get(url, { failOnStatusCode: false, timeout: 15000 });
+      throw classifyStatus(r.status());
+    }
+    if (resp && resp.status() >= 400) throw classifyStatus(resp.status());
+
     await sleep(3500);
+
+    const gone = page.getByText(/video currently unavailable|this video is private|couldn.t find this video/i).first();
+    if (await gone.isVisible().catch(() => false)) {
+      throw new Error('UNAVAILABLE: video deleted or private');
+    }
 
     const icon = await findRepostIcon(page);
     if (!icon) {
@@ -237,7 +258,9 @@ async function removeRepost(url) {
       throw new Error('Still reposted after click');
     }
   } catch (err) {
-    await page.screenshot({ path: path.join(__dirname, `error-${Date.now()}.png`) }).catch(() => {});
+    if (!/^(UNAVAILABLE|BLOCKED)/.test(err.message)) {
+      await page.screenshot({ path: path.join(__dirname, `error-${Date.now()}.png`) }).catch(() => {});
+    }
     throw err;
   }
 }
