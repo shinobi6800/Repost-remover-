@@ -113,6 +113,20 @@ async function scanReposts(username, { onProgress = () => {}, shouldStop = () =>
   return { profile, reposts };
 }
 
-
+async function removeRepost(url) {
+  if (!ctx) throw new Error('Browser is not open');
+  const page = await getPage();
+  try {
+    await page.goto(url, { waitUntil: 'domcontentloaded' });
+    await sleep(3000);
+    const share = page.locator(SHARE_BTN).first();
+    await share.hover({ timeout: 8000 });
+    await sleep(800);
+    await page.getByText(/remove repost/i).first().click({ timeout: 5000 });
+  } catch (err) {
+    await page.screenshot({ path: path.join(__dirname, `error-${Date.now()}.png`) }).catch(() => {});
+    throw err;
+  }
+}
 
 module.exports = { isOpen, openBrowser, closeBrowser, isLoggedIn, scanReposts, removeRepost };
