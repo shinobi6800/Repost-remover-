@@ -16,6 +16,8 @@ const REPOST_ICON_SELECTORS = [
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let ctx = null;
+let currentUser = null;
+let lastScrollY = 0;
 
 function isOpen() {
   return ctx !== null;
@@ -166,6 +168,61 @@ async function scanReposts(username, { limit = 300, onProgress = () => {}, shoul
   return { profile, reposts };
 }
 
+// ---------- removal (works from the Reposts tab, no direct video page loads) ----------
+
+async function prepareRepostsTab(username) {
+  if (!ctx) throw new Error('Browser is not open');
+  currentUser = username;
+  lastScrollY = 0;
+  const page = await getPage();
+  await page.goto(`https://www.tiktok.com/@${username}`, { waitUntil: 'domcontentloaded' });
+  await sleep(3500);
+  if (!(await clickRepostsTab(page))) throw new Error('Reposts tab not found');
+  await sleep(3000);
+  await page.locator(REPOST_LINK).first().waitFor({ state: 'attached', timeout: 10000 });
+}
+
+async function onRepostGrid(page) {
+  if (/\/video\//.test(page.url())) return false;
+  return (await page.locator(REPOST_ITEM).count()) > 0;
+}
+
+async function searchGrid(page, link, startY) {
+  await page.evaluate((y) => window.scrollTo(0, y), startY);
+  await sleep(700);
+  let lastY = -1;
+  let sameCount = 0;
+  for (let i = 0; i < 400; i++) {
+    if ((await link.count()) > 0) return true;
+    const y = await page.evaluate(() => { window.scrollBy(0, 1200); return window.scrollY; });
+    await sleep(800);
+    sameCount = y === lastY ? sameCount + 1 : 0;
+    if (sameCount >= 4) return false;
+    lastY = y;
+  }
+  return false;
+}
+
+async function findInGrid(page, id) {
+  const link = page.locator(`${REPOST_ITEM} a[href*="${id}"]`).first();
+  if ((await link.count()) > 0) return link;
+  if (await searchGrid(page, link, Math.max(0, lastScrollY - 2400))) return link;
+  if (await searchGrid(page, link, 0)) return link;
+  return null;
+}
+
+async function closeModal(page) {
+  for (let i = 0; i < 2; i++) {
+    if (!/\/video\//.test(page.url())) return;
+    await page.keyboard.press('Escape');
+    await sleep(900);
+  }
+  if (/\/video\//.test(page.url())) {
+    await page.goBack({ waitUntil: 'domcontentloaded' }).catch(() => {});
+    await sleep(2000);
+  }
+}
+
 async function findRepostIcon(page) {
   for (const sel of REPOST_ICON_SELECTORS) {
     const loc = page.locator(sel);
@@ -206,28 +263,24 @@ async function debugRepostIcon(page) {
   console.log(JSON.stringify(info, null, 2));
 }
 
-function classifyStatus(status) {
-  if (status === 404 || status === 410) {
-    return new Error(`UNAVAILABLE: HTTP ${status} (video deleted or private)`);
-  }
-  return new Error(`BLOCKED: HTTP ${status} (rate limit or bot block, wait about an hour)`);
-}
-
 async function removeRepost(url) {
   if (!ctx) throw new Error('Browser is not open');
+  if (!currentUser) throw new Error('Call prepareRepostsTab first');
   const page = await getPage();
-  try {
-    let resp = null;
-    try {
-      resp = await page.goto(url, { waitUntil: 'domcontentloaded' });
-    } catch (e) {
-      if (!/ERR_HTTP_RESPONSE_CODE_FAILURE/.test(e.message)) throw e;
-      const r = await ctx.request.get(url, { failOnStatusCode: false, timeout: 15000 });
-      throw classifyStatus(r.status());
-    }
-    if (resp && resp.status() >= 400) throw classifyStatus(resp.status());
+  const id = (url.match(/\/video\/(\d+)/) || [])[1];
+  if (!id) throw new Error('Bad video URL');
 
-    await sleep(3500);
+  try {
+    if (!(await onRepostGrid(page))) await prepareRepostsTab(currentUser);
+
+    const link = await findInGrid(page, id);
+    if (!link) throw new Error('Not found in Reposts grid');
+
+    await link.scrollIntoViewIfNeeded();
+    lastScrollY = await page.evaluate(() => window.scrollY);
+    await link.click({ timeout: 5000 });
+    await page.waitForURL(new RegExp(id), { timeout: 10000 });
+    await sleep(3000);
 
     const gone = page.getByText(/video currently unavailable|this video is private|couldn.t find this video/i).first();
     if (await gone.isVisible().catch(() => false)) {
@@ -258,11 +311,13 @@ async function removeRepost(url) {
       throw new Error('Still reposted after click');
     }
   } catch (err) {
-    if (!/^(UNAVAILABLE|BLOCKED)/.test(err.message)) {
+    if (!err.message.startsWith('UNAVAILABLE')) {
       await page.screenshot({ path: path.join(__dirname, `error-${Date.now()}.png`) }).catch(() => {});
     }
     throw err;
+  } finally {
+    await closeModal(page).catch(() => {});
   }
 }
 
-module.exports = { isOpen, openBrowser, closeBrowser, isLoggedIn, scanReposts, removeRepost };
+module.exports = { isOpen, openBrowser, closeBrowser, isLoggedIn, scanReposts, prepareRepostsTab, removeRepost };
