@@ -6,11 +6,11 @@ const PROFILE_DIR = path.join(__dirname, 'tiktok-profile');
 const REPOST_ITEM = '[data-e2e="user-repost-item"]';
 const REPOST_LINK = `${REPOST_ITEM} a[href*="/video/"]`;
 
-const REPOST_ICON_SELECTORS = [
-  '[data-e2e="repost-icon"]',
+const REPOST_BTN_SELECTORS = [
+  '[data-e2e="video-share-repost"]',
+  '#icon-element-repost',
   '[data-e2e="browse-repost"]',
-  '[data-e2e*="repost" i]:not([data-e2e="repost-tab"]):not([data-e2e*="item"]):not([data-e2e*="list"])',
-  '[aria-label*="repost" i]',
+  '[data-e2e="repost-icon"]',
 ];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -223,8 +223,8 @@ async function closeModal(page) {
   }
 }
 
-async function findRepostIcon(page) {
-  for (const sel of REPOST_ICON_SELECTORS) {
+async function findRepostButton(page) {
+  for (const sel of REPOST_BTN_SELECTORS) {
     const loc = page.locator(sel);
     const n = await loc.count();
     for (let i = 0; i < n; i++) {
@@ -235,31 +235,34 @@ async function findRepostIcon(page) {
   return null;
 }
 
-// The repost button is a toggle: yellow = currently reposted.
-async function isReposted(icon) {
-  return icon.evaluate((root) => {
-    const yellow = (c) => {
-      const m = (c || '').match(/[\d.]+/g);
-      if (!m || m.length < 3) return false;
-      const [r, g, b] = m.map(Number);
-      const a = m.length > 3 ? Number(m[3]) : 1;
-      return a > 0 && r > 200 && g > 140 && g < 235 && b < 110;
-    };
-    const els = [root, root.parentElement, root.parentElement?.parentElement, ...root.querySelectorAll('*')].filter(Boolean);
-    return els.some((el) => {
-      const cs = getComputedStyle(el);
-      return yellow(cs.backgroundColor) || yellow(cs.fill) || yellow(cs.color);
-    });
-  });
+// A reposted video shows a "You reposted" label under the caption.
+async function youRepostedVisible(page) {
+  return page.getByText(/^\s*You reposted\s*$/i).first().isVisible().catch(() => false);
 }
 
-async function debugRepostIcon(page) {
+// Waits for the "You reposted" label (TikTok can load it a moment after the page).
+// Fallback: hover the button; the tooltip says "Remove repost" when reposted.
+async function waitForReposted(page) {
+  for (let i = 0; i < 8; i++) {
+    const btn = await findRepostButton(page);
+    if (btn && (await youRepostedVisible(page))) return { btn, reposted: true };
+    await sleep(800);
+  }
+  const btn = await findRepostButton(page);
+  if (!btn) return { btn: null, reposted: false };
+  await btn.hover({ timeout: 3000 }).catch(() => {});
+  await sleep(900);
+  const tip = await page.getByText(/^\s*Remove repost\s*$/i).first().isVisible().catch(() => false);
+  return { btn, reposted: tip };
+}
+
+async function debugRepostButton(page) {
   const info = await page.evaluate(() => ({
     url: location.href,
     e2e: [...new Set([...document.querySelectorAll('[data-e2e]')].map((e) => e.getAttribute('data-e2e')))],
     aria: [...new Set([...document.querySelectorAll('[aria-label]')].map((e) => e.getAttribute('aria-label')))],
   }));
-  console.log('--- DEBUG (repost icon) ---');
+  console.log('--- DEBUG (repost button) ---');
   console.log(JSON.stringify(info, null, 2));
 }
 
@@ -280,36 +283,44 @@ async function removeRepost(url) {
     lastScrollY = await page.evaluate(() => window.scrollY);
     await link.click({ timeout: 5000 });
     await page.waitForURL(new RegExp(id), { timeout: 10000 });
-    await sleep(3000);
+    await sleep(2500);
 
     const gone = page.getByText(/video currently unavailable|this video is private|couldn.t find this video/i).first();
     if (await gone.isVisible().catch(() => false)) {
       throw new Error('UNAVAILABLE: video deleted or private');
     }
 
-    const icon = await findRepostIcon(page);
-    if (!icon) {
-      await debugRepostIcon(page);
-      throw new Error('Repost icon not found');
+    const { btn, reposted } = await waitForReposted(page);
+    if (!btn) {
+      await debugRepostButton(page);
+      throw new Error('Repost button not found');
+    }
+    if (!reposted) {
+      throw new Error('No "You reposted" label: not reposted (or label not shown). Skipped to avoid reposting.');
     }
 
-    if (!(await isReposted(icon))) {
-      throw new Error('Icon not yellow: not reposted (or color not detected). Skipped to avoid reposting.');
+    await btn.click({ timeout: 5000 });
+    await page.mouse.move(5, 300).catch(() => {});
+
+    let removed = false;
+    for (let i = 0; i < 8 && !removed; i++) {
+      await sleep(800);
+      removed = !(await youRepostedVisible(page));
     }
 
-    await icon.click({ timeout: 5000 });
-    await sleep(1500);
-
-    const menu = page.getByText(/remove repost/i).first();
-    if (await menu.isVisible().catch(() => false)) {
-      await menu.click({ timeout: 3000 });
-      await sleep(1500);
+    if (!removed) {
+      // Possible confirmation dialog. Only real buttons are clicked, never tooltips.
+      const confirmBtn = page.getByRole('button', { name: /^(remove repost|remove|undo repost|confirm)$/i }).first();
+      if (await confirmBtn.isVisible().catch(() => false)) {
+        await confirmBtn.click({ timeout: 3000 });
+        for (let i = 0; i < 6 && !removed; i++) {
+          await sleep(800);
+          removed = !(await youRepostedVisible(page));
+        }
+      }
     }
 
-    const after = await findRepostIcon(page);
-    if (after && (await isReposted(after))) {
-      throw new Error('Still reposted after click');
-    }
+    if (!removed) throw new Error('Still reposted after click');
   } catch (err) {
     if (!err.message.startsWith('UNAVAILABLE')) {
       await page.screenshot({ path: path.join(__dirname, `error-${Date.now()}.png`) }).catch(() => {});
